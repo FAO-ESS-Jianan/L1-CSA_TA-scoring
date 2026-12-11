@@ -1,0 +1,1647 @@
+---
+title: "AFS Data Platform: Sub-indicator Availability Monitor"
+author: "SCOPE"
+date: today
+params:
+  year_from: 2010
+  year_to: 2025
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    page-layout: full
+    embed-resources: true
+    theme: cosmo
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+
+library(tidyverse)
+library(arrow)
+library(janitor)
+library(here)
+library(plotly)
+library(DT)
+library(htmltools)
+
+# ----------------------------------------------------------------------
+# 0. Load data & parameters
+#    Files downloaded by Step 1 of the template (data/0_downloaded/).
+#    The heavy JSON columns are not needed here and are not read.
+# ----------------------------------------------------------------------
+file_loc <- list(
+  stg_db        = here("data", "0_downloaded", "exp_stg_long_tbl_merged.parquet"),
+  dim_area      = here("data", "0_downloaded", "dim_ref_scope_country_tbl.csv"),
+  dim_region    = here("data", "0_downloaded", "dim_ref_scope_region_tbl.parquet"),
+  cfg_stage_tbl = here("data", "0_downloaded", "cfg_stage_tbl.csv")
+)
+
+file_dat <- list(
+  db = list(
+    stg_db        = read_parquet(file_loc$stg_db,
+                                 col_select = -c(GEO, TIME_PERIOD, SERIES, DIMS, ATTRS)),
+    # CSV columns are read as text, so codes keep their leading zeros
+    dim_area      = read_csv(file_loc$dim_area,
+                             col_types = cols(.default = col_character())),
+    dim_region    = read_parquet(file_loc$dim_region),
+    cfg_stage_tbl = read_csv(file_loc$cfg_stage_tbl,
+                             col_types = cols(.default = col_character()))
+  )
+)
+db <- file_dat$db
+
+year_from      <- params$year_from
+year_to        <- params$year_to
+years_window   <- seq(year_from, year_to)
+n_years_window <- length(years_window)
+
+# ----------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------
+collapse_unique <- function(x, sep = "; ") {
+  x <- sort(unique(as.character(x[!is.na(x) & x != ""])))
+  if (length(x) == 0) NA_character_ else paste(x, collapse = sep)
+}
+
+# max() that returns a typed NA instead of -Inf
+safe_max <- function(x) {
+  x <- x[!is.na(x)]
+  if (length(x) == 0) x[NA_integer_] else max(x)
+}
+
+# Any non-empty afs_uid is a UID ("N0001", "128", ...). Only NA or ""
+# is treated as "no UID". The placeholder "N" (several INACTIVE entries)
+# is therefore one UID; it does not reach the availability calculation,
+# because the database only holds ACTIVE / REVIEW sub-indicators.
+clean_uid <- function(x) {
+  x <- str_trim(x)
+  if_else(!is.na(x) & x != "", x, NA_character_)
+}
+
+na_txt    <- function(x, na = "n/a") if_else(is.na(x), na, as.character(x))
+fmt_pct   <- function(x, acc = 0.1) if_else(is.na(x), "n/a", scales::percent(x, accuracy = acc))
+fmt_num   <- function(x, digits = 1) if_else(is.na(x), "n/a", as.character(round(x, digits)))
+wrap_html <- function(x, width = 60) str_replace_all(str_wrap(na_txt(x), width), "\n", "<br>")
+
+# Readable label from code + name
+lbl <- function(code, name) {
+  case_when(
+    !is.na(code) & !is.na(name) ~ paste0(code, " – ", name),
+    !is.na(name) ~ name,
+    !is.na(code) ~ code,
+    TRUE ~ "(blank)"
+  )
+}
+
+make_palette <- function(levels, palette = "Set2") {
+  n <- length(levels)
+  cols <- if (n <= 8) {
+    RColorBrewer::brewer.pal(max(3, n), palette)[seq_len(n)]
+  } else {
+    grDevices::colorRampPalette(RColorBrewer::brewer.pal(8, palette))(n)
+  }
+  setNames(cols, levels)
+}
+
+# Standard DT layout used throughout the report.
+# `df` must already carry its display column names.
+make_dt <- function(df,
+                    group_cols     = NULL,
+                    center_cols    = NULL,
+                    ellipsis_cols  = NULL,
+                    ellipsis_width = 50,
+                    page_length    = 25,
+                    file_name      = "afs_export",
+                    row_group_opts = list()) {
+  col_idx <- function(cols) match(cols, names(df)) - 1L
+  defs <- list()
+  if (length(center_cols)) {
+    defs <- append(defs, list(list(className = "dt-center", targets = col_idx(center_cols))))
+  }
+  if (length(group_cols)) {
+    defs <- append(defs, list(list(visible = FALSE, targets = col_idx(group_cols))))
+  }
+  if (length(ellipsis_cols)) {
+    defs <- append(defs, list(list(
+      targets = col_idx(ellipsis_cols),
+      render  = JS(sprintf("$.fn.dataTable.render.ellipsis(%d, false)", ellipsis_width))
+    )))
+  }
+  # Export ALL columns (incl. columns hidden by RowGroup) via explicit indices.
+  # NB: ":all" is not a valid DataTables column selector and breaks the buttons.
+  # orthogonal = "export" -> raw values (full text behind ellipsis, decimals for %).
+  # Rows exported = all rows matching the current filters (all pages).
+  export_opts <- list(
+    columns    = as.list(seq_along(df) - 1L),
+    orthogonal = "export",
+    modifier   = list(search = "applied", order = "applied", page = "all")
+  )
+  opts <- list(
+    pageLength = page_length,
+    lengthMenu = list(c(10, 25, 50, -1), c("10", "25", "50", "All")),
+    autoWidth  = TRUE,
+    scrollX    = TRUE,
+    dom        = "Blfrtip",
+    buttons    = list(
+      list(extend = "copy",  text = "Copy",         exportOptions = export_opts),
+      list(extend = "csv",   text = "Export CSV",   exportOptions = export_opts,
+           filename = file_name, charset = "utf-8", bom = TRUE),
+      list(extend = "excel", text = "Export Excel", exportOptions = export_opts,
+           filename = file_name, title = "")
+    ),
+    columnDefs = defs
+  )
+  if (length(group_cols)) {
+    opts$rowGroup   <- c(list(dataSrc = col_idx(group_cols)), row_group_opts)
+    opts$orderFixed <- lapply(col_idx(group_cols), function(i) list(i, "asc"))
+  }
+  datatable(
+    df,
+    filter     = "top",
+    rownames   = FALSE,
+    class      = "display compact",
+    extensions = c("Buttons", if (length(group_cols)) "RowGroup"),
+    plugins    = if (length(ellipsis_cols)) "ellipsis",
+    options    = opts
+  )
+}
+
+# Traffic-light colouring for 0–1 shares (NA cells stay blank)
+heat_style <- function(dt, cols) {
+  formatStyle(
+    dt, cols,
+    backgroundColor = styleInterval(
+      c(0, 0.25, 0.5, 0.75),
+      c("#f4cccc", "#fce5cd", "#fff2cc", "#d9ead3", "#a8d08d")
+    )
+  )
+}
+
+bar_style <- function(dt, cols, colour = "#9fc5e8") {
+  formatStyle(
+    dt, cols,
+    background         = styleColorBar(c(0, 1), colour),
+    backgroundSize     = "98% 70%",
+    backgroundRepeat   = "no-repeat",
+    backgroundPosition = "center"
+  )
+}
+
+status_levels  <- c("Available", "Country Only", "Region Only", "Not Available")
+status_colors  <- c("#d9ead3", "#cfe2f3", "#fff2cc", "#f4cccc")
+status_symbols <- c("Available" = "circle", "Country Only" = "square",
+                    "Region Only" = "triangle-up", "Not Available" = "x")
+```
+
+```{r}
+#| label: prep-reference
+
+# ----------------------------------------------------------------------
+# 1. Reference tables (evaluation universes)
+#    Country = ALL FAO Member Nations in dim_area
+#    Region  = ALL M49 aggregates in dim_region
+# ----------------------------------------------------------------------
+fao_members <- db$dim_area |>
+  filter(category == "FAO MEMBER NATION") |>
+  transmute(
+    m49_code,
+    country_name = list_name,
+    iso3c,
+    region       = replace_na(m49_region_name, "Other"),
+    subregion    = replace_na(m49_sub_region_name, "Other"),
+    income_group = replace_na(wb_income_group, "n/a")
+  )
+
+region_ref <- db$dim_region |>
+  transmute(
+    region_type = str_to_title(str_replace_all(region_type, "_", " ")),
+    region_code,
+    region_name
+  ) |>
+  mutate(region_type = fct_inorder(region_type))
+
+n_fao     <- nrow(fao_members)
+n_regions <- nrow(region_ref)
+
+# ----------------------------------------------------------------------
+# 2. Configuration table & framework structure (Active / Review / Inactive)
+# ----------------------------------------------------------------------
+cfg <- db$cfg_stage_tbl |>
+  mutate(
+    afs_uid_clean = clean_uid(afs_uid),
+    cfg_status = str_to_title(str_trim(coalesce(status, "(blank)"))),
+    is_deleted = str_detect(str_to_upper(coalesce(status, "")), "DELET")
+  )
+
+cfg_struct <- cfg |> filter(!is_deleted)
+
+cfg_status_levels <- union(c("Active", "Review", "Inactive"), sort(unique(cfg_struct$cfg_status)))
+cfg_status_colors <- setNames(
+  c("#d9ead3", "#fff2cc", "#e0e0e0", rep("#ead1dc", max(0, length(cfg_status_levels) - 3))),
+  cfg_status_levels
+)
+
+struct_df <- cfg_struct |>
+  transmute(
+    outcome      = lbl(afs_outcome_code, afs_outcome_name),
+    theme        = lbl(afs_theme_code, afs_theme_name),
+    subtheme     = lbl(afs_subtheme_code, afs_subtheme_name),
+    indicator    = lbl(afs_indicator_code, afs_indicator_name),
+    # Indicators are counted by name; entries without an indicator name are not counted
+    indicator_name = na_if(str_trim(afs_indicator_name), ""),
+    subindicator = lbl(afs_subindicator_code, afs_subindicator_name),
+    leaf_id      = coalesce(afs_uid_clean, afs_id),
+    is_basic     = coalesce(afs_outcome_code == "OT00", FALSE) |
+                   coalesce(str_detect(afs_outcome_name, regex("basic", ignore_case = TRUE)), FALSE),
+    cfg_status
+  ) |>
+  distinct()
+
+hier_levels <- c("outcome", "theme", "subtheme", "indicator", "subindicator")
+level_label <- c(outcome = "Outcome", theme = "Theme", subtheme = "Subtheme",
+                 indicator = "Indicator", subindicator = "Sub-indicator")
+
+# Sub-indicator count per configuration status (all statuses listed, incl. 0)
+status_block <- function(st, leaf) {
+  keep <- !duplicated(leaf)
+  tb <- table(factor(st[keep], levels = cfg_status_levels))
+  paste0("&nbsp;&nbsp;", names(tb), ": ", as.integer(tb), collapse = "<br>")
+}
+
+# Number of indicators under each subtheme (shown in the theme pop-up)
+subtheme_indicator_txt <- struct_df |>
+  summarise(n_ind = n_distinct(indicator_name, na.rm = TRUE), .by = c(outcome, theme, subtheme)) |>
+  arrange(outcome, theme, subtheme) |>
+  summarise(
+    subtheme_list = paste0("&nbsp;&nbsp;• ", str_trunc(subtheme, 55), ": ", n_ind,
+                           if_else(n_ind == 1, " indicator", " indicators"), collapse = "<br>"),
+    .by = c(outcome, theme)
+  ) |>
+  transmute(id = paste(outcome, theme, sep = " | "), subtheme_list)
+
+struct_nodes <- map(seq_along(hier_levels), function(i) {
+  cols <- hier_levels[seq_len(i)]
+  struct_df |>
+    summarise(
+      n_theme        = n_distinct(theme),
+      n_subtheme     = n_distinct(subtheme),
+      n_indicator    = n_distinct(indicator_name, na.rm = TRUE),
+      n_subindicator = n_distinct(leaf_id),
+      status_txt     = status_block(cfg_status, leaf_id),
+      leaf_status    = paste(sort(unique(cfg_status)), collapse = " / "),
+      leaf_uid       = paste(sort(unique(leaf_id)), collapse = ", "),
+      .by = all_of(cols)
+    ) |>
+    mutate(
+      level  = hier_levels[i],
+      label  = .data[[hier_levels[i]]],
+      id     = do.call(paste, c(pick(all_of(cols)), sep = " | ")),
+      parent = if (i == 1) "" else do.call(paste, c(pick(all_of(cols[-i])), sep = " | "))
+    ) |>
+    select(level, label, id, parent, starts_with("n_"), status_txt, leaf_status, leaf_uid)
+}) |>
+  list_rbind() |>
+  left_join(subtheme_indicator_txt, by = "id") |>
+  mutate(
+    display = wrap_html(str_trunc(label, 60), 22),
+    below = case_when(
+      level == "outcome"  ~ sprintf("Themes: %d<br>Subthemes: %d<br>Indicators: %d<br>",
+                                    n_theme, n_subtheme, n_indicator),
+      level == "theme"    ~ sprintf("Subthemes: %d<br>Indicators: %d<br><b>Indicators per subtheme:</b><br>%s<br>",
+                                    n_subtheme, n_indicator, subtheme_list),
+      level == "subtheme" ~ sprintf("Indicators: %d<br>", n_indicator),
+      TRUE ~ ""
+    ),
+    sub_txt = if_else(
+      level == "subindicator",
+      paste0("UID: ", leaf_uid, "<br><b>Status:</b> ", leaf_status),
+      paste0("<b>Sub-indicators: ", n_subindicator, "</b> by status:<br>", status_txt)
+    ),
+    hover = paste0(
+      "<b>", level_label[level], ":</b> ", wrap_html(label, 60), "<br>",
+      below,
+      sub_txt
+    )
+  )
+
+# Plot sizes: only leaves carry a value and parents are the sum of their children
+# (branchvalues = "remainder"). This avoids the blank chart that Plotly draws
+# with branchvalues = "total" when a parent's value < sum of its children
+# (e.g. a UID configured under more than one framework path).
+struct_nodes <- struct_nodes |>
+  mutate(plot_value = if_else(level == "subindicator", n_subindicator, 0L))
+
+# --- Structure diagnostics ---
+# (a) UIDs configured under more than one framework path
+struct_multi_path <- struct_df |>
+  distinct(leaf_id, outcome, theme, subtheme, indicator, subindicator, cfg_status) |>
+  add_count(leaf_id, name = "n_rows") |>
+  group_by(leaf_id) |>
+  filter(n_distinct(paste(outcome, theme, subtheme, indicator, subindicator)) > 1) |>
+  ungroup() |>
+  arrange(leaf_id, outcome, theme, subtheme, indicator, subindicator)
+
+# (b) duplicated node ids (would also break the chart)
+struct_dup_ids <- struct_nodes |> count(id) |> filter(n > 1)
+if (nrow(struct_dup_ids) > 0) {
+  struct_nodes <- struct_nodes |> distinct(id, .keep_all = TRUE)
+}
+
+# (c) parents whose own count is smaller than the sum of their children
+struct_total_conflicts <- struct_nodes |>
+  filter(parent != "") |>
+  summarise(children_sum = sum(n_subindicator), .by = parent) |>
+  inner_join(struct_nodes |> select(id, level, n_subindicator), by = c("parent" = "id")) |>
+  filter(children_sum > n_subindicator)
+
+# --- Overview: indicators / sub-indicators per Outcome (all non-deleted entries) ---
+outcome_summary <- function(sd) {
+  sd |>
+    summarise(
+      Indicators       = n_distinct(indicator_name, na.rm = TRUE),
+      `Sub-indicators` = n_distinct(leaf_id),
+      .by = outcome
+    )
+}
+
+overview_framework <- bind_rows(
+  struct_df |> filter(!is_basic) |> outcome_summary() |> arrange(outcome),
+  struct_df |> filter(!is_basic) |> mutate(outcome = "Total") |> outcome_summary()
+) |>
+  rename(Outcome = outcome)
+
+overview_all <- struct_df |>
+  mutate(outcome = "All outcomes (AFS Framework + Basic Indicators)") |>
+  outcome_summary() |>
+  rename(Scope = outcome)
+
+overview_basic <- bind_rows(
+  struct_df |> filter(is_basic) |> outcome_summary() |> arrange(outcome),
+  if (n_distinct(struct_df$outcome[struct_df$is_basic]) > 1) {
+    struct_df |> filter(is_basic) |> mutate(outcome = "Total") |> outcome_summary()
+  }
+) |>
+  rename(Outcome = outcome)
+
+# ----------------------------------------------------------------------
+# 3. Sub-indicator metadata from stg_db (labels & source review)
+# ----------------------------------------------------------------------
+stg_uid_values  <- unique(db$stg_db$afs_uid)
+valid_stg_uids  <- stg_uid_values[!is.na(clean_uid(stg_uid_values))]
+n_stg_rows_no_uid <- sum(!(db$stg_db$afs_uid %in% valid_stg_uids))
+
+uid_meta <- db$stg_db |>
+  filter(afs_uid %in% valid_stg_uids) |>
+  summarise(
+    afs_outcome_name      = first(afs_outcome_name),
+    afs_theme_name        = first(afs_theme_name),
+    afs_subtheme_name     = first(afs_subtheme_name),
+    afs_indicator_name    = first(afs_indicator_name),
+    afs_subindicator_name = first(afs_subindicator_name),
+    afs_subindicator_code = collapse_unique(afs_subindicator_code),
+    afs_id                = collapse_unique(afs_id),
+    source_codes          = collapse_unique(afs_source_code),
+    # text "M/D/YYYY": parse to a date first, or max() sorts it as text
+    source_updated_at     = safe_max(mdy(afs_source_updated_at, quiet = TRUE)),
+    db_year_min           = min(afs_year, na.rm = TRUE),
+    db_year_max           = safe_max(afs_year),
+    n_rows_db             = n(),
+    .by = afs_uid
+  ) |>
+  mutate(across(
+    c(afs_outcome_name, afs_theme_name, afs_subtheme_name, afs_indicator_name),
+    ~ replace_na(.x, "(Unassigned)")
+  )) |>
+  mutate(afs_subindicator_name = coalesce(afs_subindicator_name, afs_uid))
+
+cfg_struct_uids  <- unique(na.omit(cfg_struct$afs_uid_clean))
+cfg_uids_missing <- setdiff(cfg_struct_uids, uid_meta$afs_uid)
+```
+
+```{r}
+#| label: prep-unique-check
+
+# ----------------------------------------------------------------------
+# 4. Scope split + uniqueness check (UID × area × year)
+# ----------------------------------------------------------------------
+DF_country_all <- db$stg_db |>
+  filter(afs_uid %in% valid_stg_uids, afs_m49_code %in% fao_members$m49_code)
+
+DF_region_all <- db$stg_db |>
+  filter(afs_uid %in% valid_stg_uids, afs_m49_code %in% region_ref$region_code)
+
+dupes_country <- DF_country_all |> get_dupes(afs_uid, afs_m49_code, afs_year)
+dupes_region  <- DF_region_all  |> get_dupes(afs_uid, afs_m49_code, afs_year)
+
+duplicated_uid_country <- unique(dupes_country$afs_uid)
+duplicated_uid_region  <- unique(dupes_region$afs_uid)
+duplicated_uid         <- union(duplicated_uid_country, duplicated_uid_region)
+
+dupe_summary <- tibble(
+  Scope = c("Country (FAO member nations)", "Region (M49 regions)"),
+  `Rows checked` = c(nrow(DF_country_all), nrow(DF_region_all)),
+  `Duplicated combinations` = c(
+    nrow(distinct(dupes_country, afs_uid, afs_m49_code, afs_year)),
+    nrow(distinct(dupes_region,  afs_uid, afs_m49_code, afs_year))
+  ),
+  `Affected UIDs` = c(length(duplicated_uid_country), length(duplicated_uid_region))
+)
+
+# One row per duplicated UID: framework info, sources and how much is duplicated
+dupe_uid_tbl <- bind_rows(
+  dupes_country |> mutate(dup_scope = "Country"),
+  dupes_region  |> mutate(dup_scope = "Region")
+) |>
+  summarise(
+    combos_country = n_distinct(afs_m49_code[dup_scope == "Country"], afs_year[dup_scope == "Country"]),
+    combos_region  = n_distinct(afs_m49_code[dup_scope == "Region"],  afs_year[dup_scope == "Region"]),
+    rows_involved  = n(),
+    extra_rows     = n() - n_distinct(dup_scope, afs_m49_code, afs_year),
+    max_copies     = max(dupe_count),
+    dup_sources    = collapse_unique(afs_source_code),
+    scopes         = collapse_unique(dup_scope, " & "),
+    .by = afs_uid
+  ) |>
+  left_join(
+    uid_meta |> select(afs_uid, afs_outcome_name, afs_theme_name, afs_subtheme_name,
+                       afs_indicator_name, afs_subindicator_name, afs_subindicator_code),
+    by = "afs_uid"
+  ) |>
+  arrange(afs_outcome_name, afs_theme_name, afs_uid)
+```
+
+```{r}
+#| label: prep-availability
+
+# ----------------------------------------------------------------------
+# 5. Sub-indicator availability
+#    Universe : all FAO members (country) / all M49 regions (region)
+#    Time     : every year in params window (year_from–year_to)
+#
+#    prcn      = areas with a non-missing value / total areas in universe   (per UID × year)
+#    timescale = share of window years with prcn > 0
+#    scale     = mean prcn over all window years
+#    UIDs without any value in a scope -> all metrics NA for that scope
+# ----------------------------------------------------------------------
+DF_country <- DF_country_all |>
+  filter(!(afs_uid %in% duplicated_uid), between(afs_year, year_from, year_to))
+
+DF_region <- DF_region_all |>
+  filter(!(afs_uid %in% duplicated_uid), between(afs_year, year_from, year_to))
+
+calc_availability <- function(df, n_areas) {
+  yearly <- df |>
+    filter(!is.na(value)) |>
+    summarise(n_areas_reporting = n_distinct(afs_m49_code), .by = c(afs_uid, afs_year)) |>
+    complete(afs_uid, afs_year = years_window, fill = list(n_areas_reporting = 0L)) |>
+    mutate(prcn = round(n_areas_reporting / n_areas, 4))
+
+  wide <- yearly |>
+    select(afs_uid, afs_year, prcn) |>
+    pivot_wider(names_from = afs_year, values_from = prcn, names_prefix = "y", names_sort = TRUE)
+
+  yearly |>
+    summarise(
+      timescale_availability = round(mean(prcn > 0), 4),
+      scale_availability     = round(mean(prcn), 4),
+      n_years_with_data      = sum(prcn > 0),
+      .by = afs_uid
+    ) |>
+    left_join(wide, by = "afs_uid")
+}
+
+coverage_extra <- function(df) {
+  df |>
+    filter(!is.na(value)) |>
+    summarise(
+      n_areas_any = n_distinct(afs_m49_code),
+      latest_year = max(afs_year),
+      .by = afs_uid
+    )
+}
+
+subindicator_country_availability_df <- calc_availability(DF_country, n_fao)
+subindicator_area_availability_df    <- calc_availability(DF_region,  n_regions)
+
+subindicator_availability_df <- uid_meta |>
+  filter(!(afs_uid %in% duplicated_uid)) |>
+  left_join(
+    subindicator_country_availability_df |>
+      select(afs_uid,
+             country_timescale_availability = timescale_availability,
+             country_scale_availability     = scale_availability,
+             country_years_with_data        = n_years_with_data),
+    by = "afs_uid"
+  ) |>
+  left_join(
+    subindicator_area_availability_df |>
+      select(afs_uid,
+             region_timescale_availability = timescale_availability,
+             region_scale_availability     = scale_availability,
+             region_years_with_data        = n_years_with_data),
+    by = "afs_uid"
+  ) |>
+  left_join(coverage_extra(DF_country) |> rename(country_n_areas_any = n_areas_any, country_latest_year = latest_year), by = "afs_uid") |>
+  left_join(coverage_extra(DF_region)  |> rename(region_n_areas_any  = n_areas_any, region_latest_year  = latest_year), by = "afs_uid") |>
+  mutate(
+    has_country_rows = afs_uid %in% DF_country$afs_uid,
+    has_region_rows  = afs_uid %in% DF_region$afs_uid,
+    c_has = !is.na(country_scale_availability),
+    r_has = !is.na(region_scale_availability),
+    status = case_when(
+      c_has  & r_has  ~ "Available",
+      c_has  & !r_has ~ "Country Only",
+      !c_has & r_has  ~ "Region Only",
+      TRUE            ~ "Not Available"
+    ) |> factor(levels = status_levels)
+  ) |>
+  select(-c_has, -r_has) |>
+  arrange(afs_outcome_name, afs_theme_name, afs_subtheme_name, afs_indicator_name, afs_subindicator_name)
+
+subindicator_unavailable <- subindicator_availability_df |>
+  filter(status == "Not Available")
+
+status_counts <- subindicator_availability_df |> count(status, .drop = FALSE)
+n_status <- setNames(status_counts$n, as.character(status_counts$status))
+```
+
+```{r}
+#| label: prep-area-metrics
+
+# ----------------------------------------------------------------------
+# 6. Area-level (country / region) metrics
+#    Sub-indicator scope = sub-indicators with data at that level
+#    Years               = params window
+# ----------------------------------------------------------------------
+uid_outcome <- uid_meta |> select(afs_uid, outcome = afs_outcome_name)
+
+area_uid_summary <- function(df) {
+  df |>
+    filter(!is.na(value)) |>
+    summarise(
+      n_years_with_data = n_distinct(afs_year),
+      latest_year       = max(afs_year),
+      .by = c(afs_m49_code, afs_uid)
+    )
+}
+
+area_metrics <- function(au, n_subind, n_years) {
+  au |>
+    summarise(
+      n_subind_any    = n(),
+      mean_n_years    = mean(n_years_with_data),
+      median_n_years  = as.numeric(median(n_years_with_data)),
+      completeness    = sum(n_years_with_data) / (n_subind * n_years),
+      avg_latest_year = mean(latest_year),
+      .by = afs_m49_code
+    ) |>
+    mutate(
+      pct_subind       = n_subind_any / n_subind,
+      mean_pct_years   = mean_n_years / n_years,
+      median_pct_years = median_n_years / n_years
+    )
+}
+
+by_outcome_share <- function(au, scope_uids, area_codes) {
+  denom <- uid_outcome |>
+    filter(afs_uid %in% scope_uids) |>
+    count(outcome, name = "n_outcome")
+  au |>
+    left_join(uid_outcome, by = "afs_uid") |>
+    count(afs_m49_code, outcome, name = "n_any") |>
+    complete(afs_m49_code = area_codes, outcome = denom$outcome, fill = list(n_any = 0L)) |>
+    left_join(denom, by = "outcome") |>
+    mutate(share = n_any / n_outcome) |>
+    select(afs_m49_code, outcome, share) |>
+    pivot_wider(names_from = outcome, values_from = share, names_sort = TRUE)
+}
+
+by_year_share <- function(df, area_codes, n_subind) {
+  df |>
+    filter(!is.na(value)) |>
+    summarise(n_any = n_distinct(afs_uid), .by = c(afs_m49_code, afs_year)) |>
+    complete(afs_m49_code = area_codes, afs_year = years_window, fill = list(n_any = 0L)) |>
+    mutate(share = n_any / n_subind)
+}
+
+# --- Country (all FAO member nations) ---
+scope_uids_country <- subindicator_availability_df |>
+  filter(!is.na(country_scale_availability)) |> pull(afs_uid)
+n_subind_country <- length(scope_uids_country)
+
+DF_country_scope <- DF_country |> filter(afs_uid %in% scope_uids_country)
+au_country       <- area_uid_summary(DF_country_scope)
+
+country_metrics_df <- fao_members |>
+  left_join(area_metrics(au_country, n_subind_country, n_years_window),
+            by = c("m49_code" = "afs_m49_code")) |>
+  mutate(
+    n_subind_any = coalesce(n_subind_any, 0L),
+    pct_subind   = coalesce(pct_subind, 0),
+    completeness = coalesce(completeness, 0)
+  )
+
+country_outcome_df <- by_outcome_share(au_country, scope_uids_country, fao_members$m49_code)
+country_year_long  <- by_year_share(DF_country_scope, fao_members$m49_code, n_subind_country)
+
+# --- Region (all M49 regions) ---
+scope_uids_region <- subindicator_availability_df |>
+  filter(!is.na(region_scale_availability)) |> pull(afs_uid)
+n_subind_region <- length(scope_uids_region)
+
+DF_region_scope <- DF_region |> filter(afs_uid %in% scope_uids_region)
+au_region       <- area_uid_summary(DF_region_scope)
+
+region_metrics_df <- region_ref |>
+  left_join(area_metrics(au_region, n_subind_region, n_years_window),
+            by = c("region_code" = "afs_m49_code")) |>
+  mutate(
+    n_subind_any = coalesce(n_subind_any, 0L),
+    pct_subind   = coalesce(pct_subind, 0),
+    completeness = coalesce(completeness, 0)
+  )
+
+region_outcome_df <- by_outcome_share(au_region, scope_uids_region, region_ref$region_code)
+region_year_long  <- by_year_share(DF_region_scope, region_ref$region_code, n_subind_region)
+```
+
+## Overview
+
+The **Sub-indicator Availability Monitor** checks how completely the AFS Indicator Framework is populated in the data platform at its most granular level, the **sub-indicator** (identified by `afs_uid`). Two fixed evaluation universes are used throughout:
+
+* **Country level:** all **`r n_fao` FAO Member Nations** listed in `dim_area`.
+* **Region level:** all **`r n_regions` M49 aggregates** listed in `dim_region` (World, regions, sub-regions, intermediate regions).
+* **Time window:** every year from **`r year_from` to `r year_to`** (`r n_years_window` years), set via the report parameters.
+
+The report is organised as follows:
+
+1. **Framework Structure:** the Outcome → Theme → Subtheme → Indicator → Sub-indicator hierarchy in `cfg_stage_tbl`, broken down by Active / Review / Inactive status.
+2. **Uniqueness Check:** each `UID × area × year` combination should appear only once.
+3. **Sub-indicator Availability:** combined country and region availability for each sub-indicator, with source codes for traceability.
+4. **Country-level Availability:** how many sub-indicators each FAO Member Nation reports, and how consistently.
+5. **Region-level Availability:** the same view for M49 regional aggregates.
+6. **Configuration Table:** the full `cfg_stage_tbl`, annotated with the check results, so issues can be traced back to their configuration entries.
+
+::: {.callout-tip}
+**Exporting tables:** every table has **Copy**, **Export CSV** and **Export Excel** buttons. The export contains **all rows that match the current filters/search (across all pages)** and all columns, including the grouping columns. Percentages are exported as decimals (e.g. 0.452) and truncated text is exported in full. Clear the filters to export the whole table. Downloads do not work inside the RStudio Viewer: open the rendered HTML in a web browser.
+:::
+
+### Key Figures
+
+```{r}
+#| label: key-settings
+
+tibble(
+  Setting = c("FAO Member Nations", "M49 Regions", "Start year", "End year"),
+  Value   = c(n_fao, n_regions, year_from, year_to)
+) |>
+  knitr::kable(caption = "Evaluation universe and time window")
+```
+
+Number of indicators and sub-indicators per Outcome in `cfg_stage_tbl`, regardless of configuration status (deleted entries excluded). Indicators are counted as distinct `afs_indicator_name` values. Entries without an indicator name are not counted as indicators, but their sub-indicators are still counted.
+
+```{r}
+#| label: key-framework
+
+overview_framework |>
+  knitr::kable(caption = "AFS Indicator Framework (excluding Basic Indicators)")
+```
+
+```{r}
+#| label: key-basic
+
+overview_basic |>
+  knitr::kable(caption = "Basic Indicators")
+```
+
+```{r}
+#| label: key-all
+
+overview_all |>
+  knitr::kable(caption = "Grand total")
+```
+
+---
+
+## 1. Framework Structure
+
+This section shows the hierarchy of the AFS Indicator Framework as configured in `cfg_stage_tbl`. Deleted entries are excluded. All remaining entries are shown with their configuration **status**:
+
+* **Active:** in production.
+* **Review:** under review before activation.
+* **Inactive:** configured but switched off.
+
+Sizes and counts refer to the number of distinct sub-indicators under each node. A sub-indicator is identified by its `afs_uid`. Entries with an empty UID are counted individually by their `afs_id`. The placeholder UID `"N"`, used by several inactive entries, counts as one sub-indicator.
+
+::: {.callout-note}
+How to interact with the charts:
+
+1. **Click** a segment to drill down; click the centre (sunburst) or the top bar (treemap) to go back up. Three levels are shown at a time; drill down to reveal deeper levels.
+2. **Hover** over a segment to see:
+   * **Outcome:** number of themes, subthemes and indicators.
+   * **Theme:** number of subthemes and indicators, plus **how many indicators each subtheme contains**.
+   * **Subtheme:** number of indicators.
+   * Indicator counts are based on `afs_indicator_name`: entries without an indicator name are not counted.
+   * **All levels:** number of sub-indicators **by configuration status** (Active / Review / Inactive).
+   * **Sub-indicator:** its UID and status.
+:::
+
+```{r}
+#| label: structure-fig-fun
+
+make_struct_fig <- function(type) {
+  args <- list(
+    struct_nodes,
+    type = type,
+    ids = ~id, labels = ~display, parents = ~parent, values = ~plot_value,
+    branchvalues = "remainder", maxdepth = 3,
+    hovertext = ~hover, hoverinfo = "text",
+    hoverlabel = list(align = "left"),
+    height = 780
+  )
+  if (type == "sunburst") args$insidetextorientation <- "radial"
+  do.call(plot_ly, args) |>
+    layout(margin = list(t = 10, l = 10, r = 10, b = 10))
+}
+```
+
+::: {.panel-tabset}
+
+#### Sunburst
+
+```{r}
+#| label: structure-sunburst
+
+make_struct_fig("sunburst")
+```
+
+#### Treemap
+
+```{r}
+#| label: structure-treemap
+
+make_struct_fig("treemap")
+```
+
+#### Indicator Table — AFS Framework
+
+Each row is an indicator, with the number of its sub-indicators in each configuration status and the total. The status of each sub-indicator is shown in brackets in the list. Outcome and Theme are used as group headers.
+
+```{r}
+#| label: structure-table-fun
+
+make_structure_table <- function(sd, file_name) {
+  status_wide <- sd |>
+    distinct(outcome, theme, subtheme, indicator, leaf_id, cfg_status) |>
+    mutate(cfg_status = factor(cfg_status, levels = cfg_status_levels)) |>
+    count(outcome, theme, subtheme, indicator, cfg_status) |>
+    pivot_wider(names_from = cfg_status, values_from = n, values_fill = 0, names_expand = TRUE)
+
+  sd |>
+    summarise(
+      Total                = n_distinct(leaf_id),
+      `Sub-indicator List` = collapse_unique(paste0(subindicator, " [", cfg_status, "]"), " | "),
+      .by = c(outcome, theme, subtheme, indicator)
+    ) |>
+    left_join(status_wide, by = c("outcome", "theme", "subtheme", "indicator")) |>
+    relocate(`Sub-indicator List`, .after = last_col()) |>
+    arrange(outcome, theme, subtheme, indicator) |>
+    rename(Outcome = outcome, Theme = theme, Subtheme = subtheme, Indicator = indicator) |>
+    make_dt(
+      group_cols     = c("Outcome", "Theme"),
+      center_cols    = c("Total", cfg_status_levels),
+      ellipsis_cols  = "Sub-indicator List",
+      ellipsis_width = 90,
+      file_name      = file_name
+    )
+}
+```
+
+```{r}
+#| label: structure-table-framework
+
+make_structure_table(filter(struct_df, !is_basic), "afs_framework_structure")
+```
+
+#### Indicator Table — Basic Indicators
+
+Same layout as the previous tab, for the Basic Indicators (`OT00`).
+
+```{r}
+#| label: structure-table-basic
+
+make_structure_table(filter(struct_df, is_basic), "afs_basic_indicators_structure")
+```
+
+:::
+
+```{r}
+#| label: structure-diagnostics
+#| results: asis
+
+if (nrow(struct_multi_path) > 0 || nrow(struct_dup_ids) > 0) {
+  cat(
+    "\n::: {.callout-warning}\n",
+    "**Structure check:** ",
+    n_distinct(struct_multi_path$leaf_id), " UID(s) are configured under more than one framework path, ",
+    nrow(struct_total_conflicts), " node(s) have children whose sub-indicator counts add up to more than the node itself, and ",
+    nrow(struct_dup_ids), " duplicated node id(s) were found. ",
+    "The charts above still render (sizes are summed from the leaves), but these entries should be corrected in `cfg_stage_tbl`. ",
+    "They are listed in the table below.\n",
+    ":::\n", sep = ""
+  )
+} else {
+  cat("\n::: {.callout-tip}\n**Structure check passed:** every UID maps to exactly one framework path.\n:::\n")
+}
+```
+
+```{r}
+#| label: structure-diagnostics-table
+
+if (nrow(struct_multi_path) > 0) {
+  struct_multi_path |>
+    transmute(
+      UID = leaf_id,
+      Outcome = outcome, Theme = theme, Subtheme = subtheme,
+      Indicator = indicator, `Sub-indicator` = subindicator,
+      `cfg Status` = cfg_status
+    ) |>
+    make_dt(
+      center_cols = c("UID", "cfg Status"),
+      file_name   = "afs_framework_uid_multiple_paths"
+    )
+}
+```
+
+---
+
+## 2. Uniqueness Check
+
+Each sub-indicator should have **at most one record per area and year** (`afs_uid × afs_m49_code × afs_year`). The check runs on the full time span in the database, separately for each scope:
+
+* **Country scope:** only records of FAO Member Nations.
+* **Region scope:** only records whose `afs_m49_code` is an M49 region code in `dim_region`.
+
+```{r}
+#| label: dupe-summary
+
+dupe_summary |> knitr::kable(format.args = list(big.mark = ","))
+```
+
+::: {.callout-important}
+**`r length(duplicated_uid)` UID(s)** have duplicated combinations in at least one scope and are **excluded from all availability calculations below**. Fix them at the source or in `cfg_stage_tbl` (see Section 6) and re-run the report.
+:::
+
+The table lists each affected UID with its framework position, the source code(s) of the duplicated records, and how much is duplicated:
+
+* **Dup. Combos (Country / Region):** number of distinct `area × year` combinations that are duplicated.
+* **Extra Rows:** number of surplus records (rows beyond the one expected per combination).
+* **Max Copies:** highest number of records found for a single combination.
+
+```{r}
+#| label: dupe-table
+
+dupe_uid_tbl |>
+  transmute(
+    Outcome = afs_outcome_name,
+    Theme = afs_theme_name,
+    Subtheme = afs_subtheme_name,
+    Indicator = afs_indicator_name,
+    `Sub-indicator` = afs_subindicator_name,
+    UID = afs_uid,
+    `Sub-indicator Code` = afs_subindicator_code,
+    `Source Code(s)` = dup_sources,
+    Scope = scopes,
+    `Dup. Combos (Country)` = combos_country,
+    `Dup. Combos (Region)` = combos_region,
+    `Extra Rows` = extra_rows,
+    `Max Copies` = max_copies
+  ) |>
+  make_dt(
+    center_cols = c("UID", "Scope", "Dup. Combos (Country)", "Dup. Combos (Region)",
+                    "Extra Rows", "Max Copies"),
+    file_name   = "afs_subindicator_duplicates"
+  )
+```
+
+---
+
+## 3. Sub-indicator Availability
+
+Availability is calculated for each sub-indicator over **`r year_from`–`r year_to`** (`r n_years_window` years), separately for the country and region universes:
+
+* **Yearly availability (`prcn`):** for each `UID × year`, the share of the universe with a non-missing value, i.e. reporting FAO members / `r n_fao`, or reporting M49 regions / `r n_regions`. A year without any value counts as 0.
+* **Timescale availability:** the share of the `r n_years_window` years with any data (`prcn` > 0). This measures *temporal* coverage.
+* **Scale availability:** the mean `prcn` across all `r n_years_window` years. It equals the share of the full `area × year` grid that holds a value.
+* **No data → NA:** if a sub-indicator has no value at all in a scope, every metric for that scope is **NA** (not 0).
+* **Status** combines the two scopes:
+  * **Available:** data at both country and region level.
+  * **Country Only:** data at country level only.
+  * **Region Only:** data at region level only.
+  * **Not Available:** no data at either level.
+
+### Visualising Sub-indicator Availability
+
+* **X-axis:** Country Timescale Availability. **Y-axis:** Country Scale Availability.
+* **Bubble size:** Region Scale Availability (larger bubbles mean better regional coverage).
+* **Colour:** Outcome. **Symbol:** Status (● Available, ■ Country Only, ▲ Region Only, ✕ Not Available).
+* Sub-indicators with NA at country level (*Region Only* and *Not Available*) are drawn at the origin; their tooltip shows "n/a".
+
+::: {.callout-note}
+How to interact with the chart:
+
+1. **Hover** over a point to see the full hierarchy, **UID**, **sub-indicator code**, **source code(s)**, the last source update, and the detailed country and region metrics.
+2. **Zoom & pan:** drag to zoom into dense clusters; double-click to reset.
+3. **Legend:** click an Outcome to toggle it on or off. The Status entries are a symbol key only.
+4. Points have a small random offset so that overlapping sub-indicators remain visible; the tooltip always shows the exact values.
+:::
+
+```{r}
+#| label: subindicator-plot
+
+set.seed(2025)
+
+sub_plot_df <- subindicator_availability_df |>
+  mutate(
+    x_plot      = coalesce(country_timescale_availability, 0) + runif(n(), -0.012, 0.012),
+    y_plot      = coalesce(country_scale_availability, 0) + runif(n(), -0.012, 0.012),
+    marker_size = 7 + 18 * coalesce(region_scale_availability, 0),
+    hover = paste0(
+      "<b>", wrap_html(afs_subindicator_name, 60), "</b><br>",
+      "UID: ", afs_uid, " | Sub-indicator code: ", na_txt(afs_subindicator_code), "<br>",
+      "Indicator: ", wrap_html(afs_indicator_name, 70), "<br>",
+      "Subtheme: ", afs_subtheme_name, "<br>",
+      "Theme: ", afs_theme_name, "<br>",
+      "Outcome: ", afs_outcome_name, "<br>",
+      "<b>Source code(s):</b> ", wrap_html(source_codes, 70), "<br>",
+      "Source updated: ", na_txt(source_updated_at), "<br>",
+      "<b>Status:</b> ", status, "<br>",
+      "<br><b>Country level (", n_fao, " FAO members)</b><br>",
+      "Timescale availability: ", fmt_pct(country_timescale_availability),
+      " (", na_txt(country_years_with_data), "/", n_years_window, " yrs with data)<br>",
+      "Scale availability: ", fmt_pct(country_scale_availability), "<br>",
+      "Countries with data: ", na_txt(country_n_areas_any), "/", n_fao, "<br>",
+      "Latest year with data: ", na_txt(country_latest_year), "<br>",
+      "<br><b>Region level (", n_regions, " M49 regions)</b><br>",
+      "Timescale availability: ", fmt_pct(region_timescale_availability),
+      " (", na_txt(region_years_with_data), "/", n_years_window, " yrs with data)<br>",
+      "Scale availability: ", fmt_pct(region_scale_availability), "<br>",
+      "Regions with data: ", na_txt(region_n_areas_any), "/", n_regions, "<br>",
+      "Latest year with data: ", na_txt(region_latest_year)
+    )
+  )
+
+outcome_levels <- sort(unique(sub_plot_df$afs_outcome_name))
+outcome_pal    <- make_palette(outcome_levels)
+
+p_sub <- plot_ly(height = 760)
+
+for (o in outcome_levels) {
+  d <- filter(sub_plot_df, afs_outcome_name == o)
+  p_sub <- add_trace(
+    p_sub,
+    x = d$x_plot, y = d$y_plot,
+    type = "scatter", mode = "markers",
+    name = o, legendgroup = "outcome",
+    legendgrouptitle = list(text = "<b>Outcome</b>"),
+    text = d$hover, hoverinfo = "text",
+    marker = list(
+      symbol   = unname(status_symbols[as.character(d$status)]),
+      size     = d$marker_size,
+      sizemode = "diameter",
+      color    = outcome_pal[[o]],
+      opacity  = 0.8,
+      line     = list(color = "#222222", width = 1)
+    )
+  )
+}
+
+# Symbol key for Status (dummy points outside the visible range)
+for (s in names(status_symbols)) {
+  p_sub <- add_trace(
+    p_sub,
+    x = -1, y = -1,
+    type = "scatter", mode = "markers",
+    name = s, legendgroup = "status",
+    legendgrouptitle = list(text = "<b>Status</b>"),
+    hoverinfo = "skip",
+    marker = list(symbol = status_symbols[[s]], size = 11, color = "#bdbdbd",
+                  line = list(color = "#222222", width = 1))
+  )
+}
+
+p_sub |>
+  layout(
+    title = list(text = "Sub-indicator Availability: Country Timescale vs. Country Scale (bubble = Region Scale)"),
+    xaxis = list(title = sprintf("Country Timescale Availability (years with data / %d)", n_years_window),
+                 tickformat = ".0%", range = c(-0.05, 1.05), zeroline = FALSE),
+    yaxis = list(title = sprintf("Country Scale Availability (share of %d FAO members × %d years with data)", n_fao, n_years_window),
+                 tickformat = ".0%", range = c(-0.05, 1.05), zeroline = FALSE),
+    legend = list(orientation = "h", x = 0, y = -0.15, groupclick = "toggleitem"),
+    margin = list(b = 140)
+  )
+```
+
+### Sub-indicator Detail Tables
+
+Metric definitions:
+
+* **UID / Sub-indicator Code / Source Code(s):** identifiers for tracing a sub-indicator back to `stg_db` and `cfg_stage_tbl`.
+* **Country / Region Timescale:** share of the `r n_years_window` years with any data.
+* **Country / Region Scale:** share of the `area × year` grid with a value (bar shading).
+* **Countries / Regions with Data:** distinct FAO members / M49 regions with at least one value in the window.
+* **Latest Year:** most recent year with a value, a proxy for timeliness.
+* **Year columns (By Year tabs):** yearly availability `prcn` (reporting areas / universe). Colour key: <span style="background:#f4cccc;padding:0 6px">0%</span> <span style="background:#fce5cd;padding:0 6px">≤25%</span> <span style="background:#fff2cc;padding:0 6px">≤50%</span> <span style="background:#d9ead3;padding:0 6px">≤75%</span> <span style="background:#a8d08d;padding:0 6px">&gt;75%</span>. Blank means NA (no data at all in that scope).
+
+::: {.callout-note}
+Interactive features:
+
+1. **Filter & search:** use the boxes above each column. Status is a drop-down filter.
+2. **Grouping:** rows are grouped under **Outcome → Theme** headers.
+3. **Export:** use **Export CSV** / **Export Excel** above the table. The current filters are respected.
+:::
+
+::: {.panel-tabset}
+
+#### Summary
+
+```{r}
+#| label: subindicator-table-summary
+
+pct_cols <- c("Country Timescale", "Country Scale", "Region Timescale", "Region Scale")
+
+subindicator_availability_df |>
+  transmute(
+    Outcome = afs_outcome_name,
+    Theme = afs_theme_name,
+    Subtheme = afs_subtheme_name,
+    Indicator = afs_indicator_name,
+    `Sub-indicator` = afs_subindicator_name,
+    UID = afs_uid,
+    `Sub-indicator Code` = afs_subindicator_code,
+    `Source Code(s)` = source_codes,
+    Status = status,
+    `Country Timescale` = country_timescale_availability,
+    `Country Scale` = country_scale_availability,
+    `Countries with Data` = country_n_areas_any,
+    `Latest Year (Country)` = country_latest_year,
+    `Region Timescale` = region_timescale_availability,
+    `Region Scale` = region_scale_availability,
+    `Regions with Data` = region_n_areas_any,
+    `Latest Year (Region)` = region_latest_year,
+    `Source Updated` = source_updated_at
+  ) |>
+  make_dt(
+    group_cols  = c("Outcome", "Theme"),
+    center_cols = c("UID", "Status", pct_cols, "Countries with Data", "Latest Year (Country)",
+                    "Regions with Data", "Latest Year (Region)"),
+    file_name   = "afs_subindicator_availability_summary"
+  ) |>
+  formatPercentage(pct_cols, digits = 1) |>
+  bar_style(c("Country Scale", "Region Scale")) |>
+  formatStyle("Status", backgroundColor = styleEqual(status_levels, status_colors))
+```
+
+#### Country — By Year
+
+```{r}
+#| label: subindicator-table-country-year
+
+sub_tbl_country_year <- subindicator_availability_df |>
+  select(afs_outcome_name, afs_theme_name, afs_subindicator_name, afs_uid, source_codes, status) |>
+  left_join(
+    subindicator_country_availability_df |> select(afs_uid, matches("^y\\d{4}$")),
+    by = "afs_uid"
+  ) |>
+  rename_with(~ str_remove(.x, "^y"), matches("^y\\d{4}$")) |>
+  rename(
+    Outcome = afs_outcome_name, Theme = afs_theme_name,
+    `Sub-indicator` = afs_subindicator_name, UID = afs_uid,
+    `Source Code(s)` = source_codes, Status = status
+  )
+
+cy_cols <- str_subset(names(sub_tbl_country_year), "^\\d{4}$")
+
+sub_tbl_country_year |>
+  make_dt(
+    group_cols  = c("Outcome", "Theme"),
+    center_cols = c("UID", "Status", cy_cols),
+    file_name   = "afs_subindicator_availability_country_by_year"
+  ) |>
+  formatPercentage(cy_cols, digits = 0) |>
+  heat_style(cy_cols) |>
+  formatStyle("Status", backgroundColor = styleEqual(status_levels, status_colors))
+```
+
+#### Region — By Year
+
+```{r}
+#| label: subindicator-table-region-year
+
+sub_tbl_region_year <- subindicator_availability_df |>
+  select(afs_outcome_name, afs_theme_name, afs_subindicator_name, afs_uid, source_codes, status) |>
+  left_join(
+    subindicator_area_availability_df |> select(afs_uid, matches("^y\\d{4}$")),
+    by = "afs_uid"
+  ) |>
+  rename_with(~ str_remove(.x, "^y"), matches("^y\\d{4}$")) |>
+  rename(
+    Outcome = afs_outcome_name, Theme = afs_theme_name,
+    `Sub-indicator` = afs_subindicator_name, UID = afs_uid,
+    `Source Code(s)` = source_codes, Status = status
+  )
+
+ry_cols <- str_subset(names(sub_tbl_region_year), "^\\d{4}$")
+
+sub_tbl_region_year |>
+  make_dt(
+    group_cols  = c("Outcome", "Theme"),
+    center_cols = c("UID", "Status", ry_cols),
+    file_name   = "afs_subindicator_availability_region_by_year"
+  ) |>
+  formatPercentage(ry_cols, digits = 0) |>
+  heat_style(ry_cols) |>
+  formatStyle("Status", backgroundColor = styleEqual(status_levels, status_colors))
+```
+
+#### Not Available
+
+The `r nrow(subindicator_unavailable)` sub-indicators below have **no data** for any FAO Member Nation or M49 region in `r year_from`–`r year_to`. **Diagnosis** separates two cases: no records in either universe at all (for example, stored only for non-M49 aggregates or outside the time window), and records that exist but whose values are all empty. **Years in DB** shows the full year span stored in `stg_db` for any area.
+
+```{r}
+#| label: subindicator-table-unavailable
+
+subindicator_unavailable |>
+  transmute(
+    Outcome = afs_outcome_name,
+    Theme = afs_theme_name,
+    Indicator = afs_indicator_name,
+    `Sub-indicator` = afs_subindicator_name,
+    UID = afs_uid,
+    `Sub-indicator Code` = afs_subindicator_code,
+    `Source Code(s)` = source_codes,
+    Diagnosis = case_when(
+      !has_country_rows & !has_region_rows ~ "No FAO-member / M49-region records in window",
+      TRUE ~ "Records in scope, but all values missing"
+    ),
+    `Years in DB` = paste0(na_txt(db_year_min), "–", na_txt(db_year_max)),
+    `Rows in DB` = n_rows_db,
+    `Source Updated` = source_updated_at
+  ) |>
+  make_dt(
+    group_cols  = c("Outcome", "Theme"),
+    center_cols = c("UID", "Years in DB", "Rows in DB"),
+    file_name   = "afs_subindicator_not_available"
+  )
+```
+
+:::
+
+```{r}
+#| label: missing-from-db-note
+#| results: asis
+
+if (length(cfg_uids_missing) > 0) {
+  cat(
+    "\n::: {.callout-warning}\n",
+    "**", length(cfg_uids_missing), " non-deleted UID(s) in `cfg_stage_tbl` have no records in `stg_db` at all** ",
+    "and are not shown above. They are flagged as *Not in stg_db* in Section 6.\n",
+    ":::\n", sep = ""
+  )
+}
+```
+
+---
+
+## 4. Country-level Availability (FAO Member Nations)
+
+This section looks at data availability for **all `r n_fao` FAO Member Nations**, including those that report nothing. The reference set is the **`r n_subind_country` sub-indicators that have country-level data** (status *Available* or *Country Only*) over the `r n_years_window` years of the window.
+
+* **Active Sub-indicators:** number of sub-indicators with at least one value for the country.
+* **Sub-indicator Coverage:** Active Sub-indicators / `r n_subind_country`.
+* **Mean / Median Temporal Coverage:** among active sub-indicators, the average / median share of the `r n_years_window` years with data. NA if the country has no data.
+* **Overall Completeness:** share of all `sub-indicator × year` cells (`r n_subind_country` × `r n_years_window`) that hold a value.
+* **Avg Latest Year:** average of the most recent year with data across active sub-indicators, a proxy for timeliness.
+
+### Visualising Country Availability
+
+* **Y-axis:** Sub-indicator Coverage. **X-axis:** Mean Temporal Coverage.
+* **Bubble size:** number of Active Sub-indicators. **Colour:** M49 Region.
+* Countries with no data at all appear at the origin.
+
+```{r}
+#| label: country-plot
+
+country_plot_df <- country_metrics_df |>
+  mutate(
+    x_plot = coalesce(mean_pct_years, 0),
+    hover = paste0(
+      "<b>", country_name, "</b> (", na_txt(iso3c), " · M49 ", m49_code, ")<br>",
+      "Region: ", region, " / ", subregion, "<br>",
+      "Income group: ", income_group, "<br>",
+      "Sub-indicator coverage: ", fmt_pct(pct_subind), " (", n_subind_any, "/", n_subind_country, ")<br>",
+      "Mean temporal coverage: ", fmt_pct(mean_pct_years),
+      " (~", fmt_num(mean_n_years), "/", n_years_window, " yrs)<br>",
+      "Median temporal coverage: ", fmt_pct(median_pct_years),
+      " (~", fmt_num(median_n_years), "/", n_years_window, " yrs)<br>",
+      "Overall completeness: ", fmt_pct(completeness), "<br>",
+      "Avg latest year: ", fmt_num(avg_latest_year)
+    )
+  )
+
+region_pal <- make_palette(sort(unique(country_plot_df$region)))
+
+plot_ly(
+  country_plot_df,
+  x = ~x_plot, y = ~pct_subind,
+  type = "scatter", mode = "markers",
+  color = ~region, colors = region_pal,
+  size = ~n_subind_any, sizes = c(6, 30),
+  text = ~hover, hoverinfo = "text",
+  marker = list(opacity = 0.8, sizemode = "diameter", line = list(color = "#333333", width = 0.6)),
+  height = 700
+) |>
+  layout(
+    title = list(text = "Country Availability: Sub-indicator Coverage vs. Mean Temporal Coverage"),
+    xaxis = list(title = sprintf("Mean Temporal Coverage (years with data / %d)", n_years_window),
+                 tickformat = ".0%", range = c(-0.03, 1.05), zeroline = FALSE),
+    yaxis = list(title = sprintf("Sub-indicator Coverage (active / %d sub-indicators)", n_subind_country),
+                 tickformat = ".0%", range = c(-0.03, 1.05), zeroline = FALSE),
+    legend = list(orientation = "h", x = 0, y = -0.15, title = list(text = "<b>Region:</b> ")),
+    margin = list(b = 120)
+  )
+```
+
+### Country Detail Tables
+
+* **Summary:** the metrics above for each country, grouped by **Region → Subregion**.
+* **By Outcome:** share of the in-scope sub-indicators within each Outcome that the country reports (≥1 value).
+* **By Year:** share of the `r n_subind_country` in-scope sub-indicators with a value in each year.
+
+::: {.panel-tabset}
+
+#### Summary
+
+```{r}
+#| label: country-table-summary
+
+country_metrics_df |>
+  arrange(region, subregion, country_name) |>
+  transmute(
+    Region = region,
+    Subregion = subregion,
+    Country = country_name,
+    ISO3 = iso3c,
+    M49 = m49_code,
+    `Income Group` = income_group,
+    `Active Sub-indicators` = n_subind_any,
+    `Sub-indicator Coverage` = pct_subind,
+    `Mean Temporal Coverage` = mean_pct_years,
+    `Median Temporal Coverage` = median_pct_years,
+    `Mean Years` = mean_n_years,
+    `Overall Completeness` = completeness,
+    `Avg Latest Year` = avg_latest_year
+  ) |>
+  make_dt(
+    group_cols  = c("Region", "Subregion"),
+    center_cols = c("ISO3", "M49", "Active Sub-indicators", "Sub-indicator Coverage",
+                    "Mean Temporal Coverage", "Median Temporal Coverage", "Mean Years",
+                    "Overall Completeness", "Avg Latest Year"),
+    file_name   = "afs_country_availability_summary"
+  ) |>
+  formatPercentage(c("Sub-indicator Coverage", "Mean Temporal Coverage",
+                     "Median Temporal Coverage", "Overall Completeness"), digits = 1) |>
+  formatRound(c("Mean Years", "Avg Latest Year"), digits = 1) |>
+  bar_style(c("Sub-indicator Coverage", "Overall Completeness"))
+```
+
+#### By Outcome
+
+```{r}
+#| label: country-table-outcome
+
+country_outcome_tbl <- fao_members |>
+  select(Region = region, Subregion = subregion, Country = country_name, M49 = m49_code) |>
+  left_join(country_outcome_df, by = c("M49" = "afs_m49_code")) |>
+  arrange(Region, Subregion, Country)
+
+co_cols <- setdiff(names(country_outcome_tbl), c("Region", "Subregion", "Country", "M49"))
+
+country_outcome_tbl |>
+  make_dt(
+    group_cols  = c("Region", "Subregion"),
+    center_cols = c("M49", co_cols),
+    file_name   = "afs_country_availability_by_outcome"
+  ) |>
+  formatPercentage(co_cols, digits = 0) |>
+  heat_style(co_cols)
+```
+
+#### By Year
+
+```{r}
+#| label: country-table-year
+
+country_year_tbl <- country_year_long |>
+  select(afs_m49_code, afs_year, share) |>
+  pivot_wider(names_from = afs_year, values_from = share, names_sort = TRUE)
+
+country_year_tbl <- fao_members |>
+  select(Region = region, Subregion = subregion, Country = country_name, M49 = m49_code) |>
+  left_join(country_year_tbl, by = c("M49" = "afs_m49_code")) |>
+  arrange(Region, Subregion, Country)
+
+cyr_cols <- str_subset(names(country_year_tbl), "^\\d{4}$")
+
+country_year_tbl |>
+  make_dt(
+    group_cols  = c("Region", "Subregion"),
+    center_cols = c("M49", cyr_cols),
+    file_name   = "afs_country_availability_by_year"
+  ) |>
+  formatPercentage(cyr_cols, digits = 0) |>
+  heat_style(cyr_cols)
+```
+
+:::
+
+---
+
+## 5. Region-level Availability (M49 Regions)
+
+This section applies the same metrics to **all `r n_regions` M49 aggregates** in `dim_region`. The reference set is the **`r n_subind_region` sub-indicators with region-level data** (status *Available* or *Region Only*) over the `r n_years_window` years of the window. Regional aggregates are usually computed from country data, so gaps here often reflect gaps in country reporting, or sources that do not publish M49 aggregates.
+
+::: {.panel-tabset}
+
+#### Coverage vs. Temporal
+
+```{r}
+#| label: region-plot
+
+region_plot_df <- region_metrics_df |>
+  mutate(
+    x_plot = coalesce(mean_pct_years, 0),
+    hover = paste0(
+      "<b>", region_name, "</b> (M49 ", region_code, ")<br>",
+      "Type: ", region_type, "<br>",
+      "Sub-indicator coverage: ", fmt_pct(pct_subind), " (", n_subind_any, "/", n_subind_region, ")<br>",
+      "Mean temporal coverage: ", fmt_pct(mean_pct_years),
+      " (~", fmt_num(mean_n_years), "/", n_years_window, " yrs)<br>",
+      "Median temporal coverage: ", fmt_pct(median_pct_years), "<br>",
+      "Overall completeness: ", fmt_pct(completeness), "<br>",
+      "Avg latest year: ", fmt_num(avg_latest_year)
+    )
+  )
+
+plot_ly(
+  region_plot_df,
+  x = ~x_plot, y = ~pct_subind,
+  type = "scatter", mode = "markers",
+  color = ~region_type, colors = make_palette(levels(region_plot_df$region_type), "Dark2"),
+  size = ~n_subind_any, sizes = c(8, 30),
+  text = ~hover, hoverinfo = "text",
+  marker = list(opacity = 0.8, sizemode = "diameter", line = list(color = "#333333", width = 0.6)),
+  height = 650
+) |>
+  layout(
+    title = list(text = "Region Availability: Sub-indicator Coverage vs. Mean Temporal Coverage"),
+    xaxis = list(title = sprintf("Mean Temporal Coverage (years with data / %d)", n_years_window),
+                 tickformat = ".0%", range = c(-0.03, 1.05), zeroline = FALSE),
+    yaxis = list(title = sprintf("Sub-indicator Coverage (active / %d sub-indicators)", n_subind_region),
+                 tickformat = ".0%", range = c(-0.03, 1.05), zeroline = FALSE),
+    legend = list(orientation = "h", x = 0, y = -0.15, title = list(text = "<b>Region type:</b> ")),
+    margin = list(b = 120)
+  )
+```
+
+#### Year Heatmap
+
+Each cell shows the share of the `r n_subind_region` in-scope sub-indicators with a value for that region and year.
+
+```{r}
+#| label: region-heatmap
+
+region_year_plot <- region_year_long |>
+  left_join(region_ref, by = c("afs_m49_code" = "region_code")) |>
+  mutate(region_label = paste0(region_name, " (", afs_m49_code, ")"))
+
+region_order <- region_ref |>
+  mutate(region_label = paste0(region_name, " (", region_code, ")")) |>
+  arrange(region_type, region_code) |>
+  pull(region_label)
+
+plot_ly(
+  region_year_plot,
+  x = ~as.character(afs_year), y = ~region_label, z = ~share,
+  type = "heatmap",
+  colorscale = list(c(0, "#f7fbff"), c(0.5, "#6baed6"), c(1, "#08306b")),
+  zmin = 0, zmax = 1,
+  colorbar = list(title = "Share", tickformat = ".0%"),
+  hovertemplate = "<b>%{y}</b><br>Year: %{x}<br>Sub-indicators with data: %{z:.1%}<extra></extra>",
+  height = 140 + 24 * n_regions
+) |>
+  layout(
+    xaxis = list(title = "Year", type = "category"),
+    yaxis = list(title = "", categoryorder = "array", categoryarray = rev(region_order)),
+    margin = list(l = 260)
+  )
+```
+
+:::
+
+### Region Detail Tables
+
+::: {.panel-tabset}
+
+#### Summary
+
+```{r}
+#| label: region-table-summary
+
+region_metrics_df |>
+  arrange(region_type, region_code) |>
+  transmute(
+    `Region Type` = region_type,
+    Region = region_name,
+    M49 = region_code,
+    `Active Sub-indicators` = n_subind_any,
+    `Sub-indicator Coverage` = pct_subind,
+    `Mean Temporal Coverage` = mean_pct_years,
+    `Median Temporal Coverage` = median_pct_years,
+    `Mean Years` = mean_n_years,
+    `Overall Completeness` = completeness,
+    `Avg Latest Year` = avg_latest_year
+  ) |>
+  make_dt(
+    group_cols  = "Region Type",
+    center_cols = c("M49", "Active Sub-indicators", "Sub-indicator Coverage",
+                    "Mean Temporal Coverage", "Median Temporal Coverage", "Mean Years",
+                    "Overall Completeness", "Avg Latest Year"),
+    page_length = 50,
+    file_name   = "afs_region_availability_summary"
+  ) |>
+  formatPercentage(c("Sub-indicator Coverage", "Mean Temporal Coverage",
+                     "Median Temporal Coverage", "Overall Completeness"), digits = 1) |>
+  formatRound(c("Mean Years", "Avg Latest Year"), digits = 1) |>
+  bar_style(c("Sub-indicator Coverage", "Overall Completeness"))
+```
+
+#### By Outcome
+
+```{r}
+#| label: region-table-outcome
+
+region_outcome_tbl <- region_ref |>
+  select(`Region Type` = region_type, Region = region_name, M49 = region_code) |>
+  left_join(region_outcome_df, by = c("M49" = "afs_m49_code")) |>
+  arrange(`Region Type`, M49)
+
+ro_cols <- setdiff(names(region_outcome_tbl), c("Region Type", "Region", "M49"))
+
+region_outcome_tbl |>
+  make_dt(
+    group_cols  = "Region Type",
+    center_cols = c("M49", ro_cols),
+    page_length = 50,
+    file_name   = "afs_region_availability_by_outcome"
+  ) |>
+  formatPercentage(ro_cols, digits = 0) |>
+  heat_style(ro_cols)
+```
+
+#### By Year
+
+```{r}
+#| label: region-table-year
+
+region_year_tbl <- region_year_long |>
+  select(afs_m49_code, afs_year, share) |>
+  pivot_wider(names_from = afs_year, values_from = share, names_sort = TRUE)
+
+region_year_tbl <- region_ref |>
+  select(`Region Type` = region_type, Region = region_name, M49 = region_code) |>
+  left_join(region_year_tbl, by = c("M49" = "afs_m49_code")) |>
+  arrange(`Region Type`, M49)
+
+rry_cols <- str_subset(names(region_year_tbl), "^\\d{4}$")
+
+region_year_tbl |>
+  make_dt(
+    group_cols  = "Region Type",
+    center_cols = c("M49", rry_cols),
+    page_length = 50,
+    file_name   = "afs_region_availability_by_year"
+  ) |>
+  formatPercentage(rry_cols, digits = 0) |>
+  heat_style(rry_cols)
+```
+
+:::
+
+---
+
+## 6. Configuration Table (`cfg_stage_tbl`)
+
+The full staging configuration, including deleted entries, is shown below so that any issue found above can be traced back to its configuration entry (`afs_id`, `afs_source_code`, `filter_string`, `pre_process`). The first columns add the results of this report:
+
+* **cfg_status:** the configuration status, normalised (Active / Review / Inactive / Deleted). Deleted rows are shown in grey.
+* **availability_status:** the Status from Section 3, or one of:
+  * *Excluded (duplicates):* the UID failed the uniqueness check (Section 2).
+  * *Not in stg_db:* the UID is configured but has no records in the database.
+  * *No UID:* the entry has an empty `afs_uid`.
+* **in_stg_db:** whether the UID has any record in `stg_db`.
+* **country_scale / region_scale:** the scale availability from Section 3 (NA means no data).
+
+```{r}
+#| label: cfg-crosstab
+
+cfg_review <- cfg |>
+  select(-is_deleted) |>
+  left_join(
+    subindicator_availability_df |>
+      select(afs_uid_clean = afs_uid,
+             availability_status = status,
+             country_scale = country_scale_availability,
+             region_scale  = region_scale_availability),
+    by = "afs_uid_clean"
+  ) |>
+  mutate(
+    in_stg_db = !is.na(afs_uid_clean) & afs_uid_clean %in% uid_meta$afs_uid,
+    availability_status = case_when(
+      is.na(afs_uid_clean)              ~ "No UID",
+      afs_uid_clean %in% duplicated_uid ~ "Excluded (duplicates)",
+      !in_stg_db                  ~ "Not in stg_db",
+      TRUE                        ~ as.character(availability_status)
+    ) |> factor(levels = c(status_levels, "Excluded (duplicates)", "Not in stg_db", "No UID"))
+  ) |>
+  select(-afs_uid_clean) |>
+  relocate(afs_id, afs_uid, cfg_status, availability_status, in_stg_db, country_scale, region_scale) |>
+  arrange(afs_id)
+
+cfg_review |>
+  count(cfg_status, availability_status, .drop = TRUE) |>
+  pivot_wider(names_from = availability_status, values_from = n, values_fill = 0) |>
+  knitr::kable(caption = "Configuration status × availability status (number of cfg rows)")
+```
+
+```{r}
+#| label: cfg-table
+
+cfg_ellipsis <- intersect(c("filter_string", "pre_process", "note"), names(cfg_review))
+deleted_vals <- unique(str_subset(cfg_review$cfg_status, "(?i)delet"))
+
+avail_status_colors <- setNames(
+  c(status_colors, "#ead1dc", "#e6b8af", "#eeeeee"),
+  c(status_levels, "Excluded (duplicates)", "Not in stg_db", "No UID")
+)
+
+dt_cfg <- cfg_review |>
+  make_dt(
+    center_cols    = c("afs_uid", "cfg_status", "status", "availability_status", "in_stg_db",
+                       "country_scale", "region_scale"),
+    ellipsis_cols  = cfg_ellipsis,
+    ellipsis_width = 40,
+    file_name      = "afs_cfg_stage_tbl_review"
+  ) |>
+  formatPercentage(c("country_scale", "region_scale"), digits = 1) |>
+  formatStyle("availability_status",
+              backgroundColor = styleEqual(names(avail_status_colors), unname(avail_status_colors))) |>
+  formatStyle("cfg_status",
+              backgroundColor = styleEqual(names(cfg_status_colors), unname(cfg_status_colors)))
+
+if (length(deleted_vals) > 0) {
+  dt_cfg <- dt_cfg |>
+    formatStyle("cfg_status", target = "row",
+                color = styleEqual(deleted_vals, rep("#9e9e9e", length(deleted_vals))))
+}
+
+dt_cfg
+```
+
+```{r}
+#| label: export
+#| include: false
+
+write_csv(subindicator_availability_df, "repo-subindicator_availability_monitor.csv")
+```
+
+```{=html}
+<script>
+// Re-align DataTables and resize Plotly widgets when switching tabs
+(function () {
+  function adjustWidgets() {
+    if (window.jQuery && jQuery.fn.dataTable) {
+      jQuery.fn.dataTable.tables({ visible: true, api: true }).columns.adjust();
+    }
+    window.dispatchEvent(new Event('resize'));
+  }
+  document.addEventListener('shown.bs.tab', adjustWidgets);
+})();
+</script>
+```

@@ -1,0 +1,25 @@
+afs_uid,indicator_name,unit,direction,ref_year,window,group_type,group_code,group_name,benchmark,worst_value,n_top,n_obs,n_members,coverage,meets_coverage,n_obs_fao,n_members_fao,coverage_fao,year_min,year_max
+2,Value of agricultural production (Int. $) per area of agricultural land,USD_PPP/ha,1,2024,2021-2024,region,142,Asia,9464.77619999998,100.36000000000001,10,49,50,0.98,TRUE,47,47,1,2022,2024
+2,Value of agricultural production (Int. $) per area of agricultural land,USD_PPP/ha,1,2024,2021-2024,region,150,Europe,4316.135249999998,475.4530000000001,8,40,51,0.7843137254901961,TRUE,39,42,0.9285714285714286,2024,2024
+2,Value of agricultural production (Int. $) per area of agricultural land,USD_PPP/ha,1,2024,2021-2024,sub_region,419,Latin America and the Caribbean,3396.910571428571,404.83400000000006,7,33,52,0.6346153846153846,TRUE,31,32,0.96875,2022,2024
+2,Value of agricultural production (Int. $) per area of agricultural land,USD_PPP/ha,1,2024,2021-2024,sub_region,015,Northern Africa,4110.06625,122.5575,2,6,7,0.8571428571428571,TRUE,6,6,1,2024,2024
+2,Value of agricultural production (Int. $) per area of agricultural land,USD_PPP/ha,1,2024,2021-2024,sub_region,021,Northern America,908.134,894.706,1,2,5,0.4,FALSE,2,2,1,2024,2024
+2,Value of agricultural production (Int. $) per area of agricultural land,USD_PPP/ha,1,2024,2021-2024,region,009,Oceania,2548.6988749999996,200.0555,4,18,29,0.6206896551724138,TRUE,15,16,0.9375,2024,2024
+2,Value of agricultural production (Int. $) per area of agricultural land,USD_PPP/ha,1,2024,2021-2024,sub_region,035,South-eastern Asia,21224.593333333334,1060.6399999999999,3,11,11,1,TRUE,11,11,1,2024,2024
+2,Value of agricultural production (Int. $) per area of agricultural land,USD_PPP/ha,1,2024,2021-2024,sub_region,202,Sub-Saharan Africa,1346.4548499999999,33.467,10,48,53,0.9056603773584906,TRUE,48,48,1,2024,2024
+2,Value of agricultural production (Int. $) per area of agricultural land,USD_PPP/ha,1,2024,2021-2024,income_group,Upper middle income,Upper middle income,2906.177458333333,115.30000000000001,12,58,58,1,TRUE,58,58,1,2024,2024
+2,Value of agricultural production (Int. $) per area of agricultural land,USD_PPP/ha,1,2024,2021-2024,income_group,High income,High income,7649.7152307692295,154.11450000000002,13,64,85,0.7529411764705882,TRUE,59,63,0.9365079365079365,2024,2024
+2,Value of agricultural production (Int. $) per area of agricultural land,USD_PPP/ha,1,2024,2021-2024,income_group,Low income,Low income,1485.1775999999995,66.446,5,25,25,1,TRUE,25,25,1,2024,2024
+2,Value of agricultural production (Int. $) per area of agricultural land,USD_PPP/ha,1,2024,2021-2024,income_group,Lower middle income,Lower middle income,2722.5495,51.737500000000004,10,46,47,0.9787234042553191,TRUE,44,45,0.9777777777777777,2022,2024
+659,Prevalence of unaffordability (PUA),%,-1,2024,2021-2024,region,142,Asia,2.2157142857142857,67.19,7,32,50,0.64,TRUE,31,47,0.6595744680851063,2024,2024
+659,Prevalence of unaffordability (PUA),%,-1,2024,2021-2024,region,150,Europe,1.1087500000000001,24.384999999999998,8,38,51,0.7450980392156863,TRUE,38,42,0.9047619047619048,2024,2024
+659,Prevalence of unaffordability (PUA),%,-1,2024,2021-2024,sub_region,419,Latin America and the Caribbean,12.72,51.92999999999999,5,23,52,0.4423076923076923,FALSE,22,32,0.6875,2023,2024
+659,Prevalence of unaffordability (PUA),%,-1,2024,2021-2024,sub_region,015,Northern Africa,9.36,44.86,1,4,7,0.5714285714285714,TRUE,4,6,0.6666666666666666,2024,2024
+659,Prevalence of unaffordability (PUA),%,-1,2024,2021-2024,sub_region,021,Northern America,3.0799999999999996,4.52,1,2,5,0.4,FALSE,2,2,1,2024,2024
+659,Prevalence of unaffordability (PUA),%,-1,2024,2021-2024,region,009,Oceania,6.065000000000003,57.63499999999999,1,2,29,0.06896551724137931,FALSE,2,16,0.125,2024,2024
+659,Prevalence of unaffordability (PUA),%,-1,2024,2021-2024,sub_region,035,South-eastern Asia,2.86,66.85999999999999,1,5,11,0.45454545454545453,FALSE,5,11,0.45454545454545453,2024,2024
+659,Prevalence of unaffordability (PUA),%,-1,2024,2021-2024,sub_region,202,Sub-Saharan Africa,46.86888888888889,91.03999999999999,9,45,53,0.8490566037735849,TRUE,45,48,0.9375,2024,2024
+659,Prevalence of unaffordability (PUA),%,-1,2024,2021-2024,income_group,Upper middle income,Upper middle income,3.99,60.35,9,43,58,0.7413793103448276,TRUE,43,58,0.7413793103448276,2024,2024
+659,Prevalence of unaffordability (PUA),%,-1,2024,2021-2024,income_group,High income,High income,1.36,43.06999999999997,10,47,85,0.5529411764705883,TRUE,47,63,0.746031746031746,2024,2024
+659,Prevalence of unaffordability (PUA),%,-1,2024,2021-2024,income_group,Low income,Low income,61.714999999999996,92.38999999999999,4,19,25,0.76,TRUE,19,25,0.76,2024,2024
+659,Prevalence of unaffordability (PUA),%,-1,2024,2021-2024,income_group,Lower middle income,Lower middle income,13.81,82.53999999999998,8,37,47,0.7872340425531915,TRUE,35,45,0.7777777777777778,2023,2024
